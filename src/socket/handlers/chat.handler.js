@@ -10,6 +10,7 @@
 
 import { getState } from "../socket.state.js";
 import { validateMessage } from "../utils/validate.js";
+import { recordMessage } from "../../moderation/callLog.js";
 
 export const chatHandler = (socket) => {
   socket.on("chat-message", ({ roomId, message } = {}) => {
@@ -20,6 +21,8 @@ export const chatHandler = (socket) => {
 
     const { ok, error } = validateMessage(message);
     if (!ok) return socket.emit("error", { code: "INVALID_MESSAGE", message: error });
+
+    recordMessage(roomId, state.userId, message.text);   // evidence, kept only while the call is live
 
     socket.to(roomId).emit("chat-message", {
       message: {

@@ -17,6 +17,7 @@ import { deleteState, getState }                               from "./socket.st
 import { webrtcHandler }                                       from "./handlers/webrtc.handler.js";
 import { chatHandler }                                         from "./handlers/chat.handler.js";
 import { watchPartyHandler }                                   from "./handlers/watchparty.handler.js";
+import { moderationHandler }                                   from "./handlers/moderation.handler.js";
 import { validateMeta, validateRoomId }                        from "./utils/validate.js";
 import { debug }                                               from "./utils/debug.js";
 
@@ -33,7 +34,7 @@ export const DEFAULT_SEARCH_LIMIT = Object.freeze({ max: 5, windowMs: 10_000 });
 export const registerSocketEvents = (
   io,
   socket,
-  { loadProfile = defaultLoadProfile, searchLimit = DEFAULT_SEARCH_LIMIT } = {},
+  { loadProfile = defaultLoadProfile, searchLimit = DEFAULT_SEARCH_LIMIT, moderation, partnerWindowMs, now } = {},
 ) => {
 
   /* ── Search helpers ── */
@@ -113,6 +114,7 @@ export const registerSocketEvents = (
   webrtcHandler(socket, io);
   chatHandler(socket, io);
   watchPartyHandler(socket, io);
+  moderationHandler(socket, io, { moderation, partnerWindowMs, now });
 
   /* ── Teardown ──
    * "disconnecting" fires while the socket is still in its rooms; "disconnect" fires after

@@ -89,3 +89,14 @@ test("cookie settings: httpOnly, path-scoped; SameSite=None implies Secure", () 
   assert.equal(authConfig.cookie.path, "/api/auth");
   if (authConfig.cookie.sameSite === "none") assert.equal(authConfig.cookie.secure, true);
 });
+
+test("MODERATION: suspended / banned errors are 403 with the `until` time (and nothing internal)", async () => {
+  const send = (err) => { let out; const res = { status(c) { out = { c }; return this; }, json(b) { out.b = b; } }; errorHandler(err, {}, res, () => {}); return out; };
+  const until = "2031-05-01T10:00:00.000Z";
+  const sus = send(Object.assign(new Error("This account is temporarily suspended"), { code: "ACCOUNT_SUSPENDED", data: { until } }));
+  assert.equal(sus.c, 403);
+  assert.deepEqual(sus.b, { error: "This account is temporarily suspended", code: "ACCOUNT_SUSPENDED", until });
+  const ban = send(Object.assign(new Error("This account has been banned"), { code: "ACCOUNT_BANNED", data: {} }));
+  assert.equal(ban.c, 403);
+  assert.deepEqual(ban.b, { error: "This account has been banned", code: "ACCOUNT_BANNED" });
+});

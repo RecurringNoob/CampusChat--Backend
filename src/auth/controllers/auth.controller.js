@@ -12,6 +12,7 @@
 import * as authService           from "../services/auth.service.js";
 import { rotateRefreshToken, REFRESH_TTL_MS } from "../services/token.service.js";
 import { authConfig }           from "../config/auth.config.js";
+import { restrictionOf }        from "../../moderation/policy.js";
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
 
@@ -29,6 +30,14 @@ const ERROR_STATUS = {
   REFRESH_TOKEN_INVALID: 401,
   OTP_LOCKED:            429,
   INVALID_INPUT:         400,
+  RATE_LIMITED:          429,
+  ACCOUNT_SUSPENDED:     403,
+  ACCOUNT_BANNED:        403,
+  FORBIDDEN:             403,
+  NOT_FOUND:             404,
+  ALREADY_RESOLVED:      409,
+  INVALID_REASON:        400,
+  INVALID_TARGET:        400,
 };
 
 export const errorHandler = (err, _req, res, _next) => {
@@ -38,7 +47,7 @@ export const errorHandler = (err, _req, res, _next) => {
     console.error("[error]", err);
     return res.status(500).json({ error: "Internal server error", code: "INTERNAL_ERROR" });
   }
-  res.status(status).json({ error: err.message, code: err.code });
+  res.status(status).json({ error: err.message, code: err.code, ...(err.data ?? {}) }); // e.g. { until } for suspensions
 };
 
 export const register = wrap(async (req, res) => {
@@ -85,6 +94,11 @@ export const getMe = wrap(async (req, res) => {
 
 /* ── Google OAuth callbacks ── */
 export const googleCallback = wrap(async (req, res) => {
+  const restriction = restrictionOf(req.user);
+  if (restriction) {
+    const qs = new URLSearchParams({ code: restriction.code, ...(restriction.until ? { until: restriction.until } : {}) });
+    return res.redirect(`${process.env.FRONTEND_URL}/suspended?${qs}`);
+  }
   const { accessToken, refreshToken } = await authService.oauthLogin(req.user._id);
 
   // Refresh token → httpOnly cookie (never visible to JS)

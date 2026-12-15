@@ -10,6 +10,7 @@
  */
 
 import { getState, setState } from "../socket.state.js";
+import { endCall } from "../../moderation/callLog.js";
 
 const IDLE = { searching: false, matched: false };
 
@@ -40,14 +41,23 @@ export const leaveRoom = (socket, io) => {
   // Tell the peer first (while they are still in the room)…
   socket.to(roomId).emit("peer-left", { remoteId: socket.id });
 
+  // Each side can still report/block the other for a short while after the call ends
+  // (people hit Next and THEN realise they want to report). Kept in memory only.
+  const ended = endCall(roomId);
+  const endedAt = Date.now();
+  const myUser = state.userId ?? null;
+  const partnerUser = ended?.users.find((u) => u != null && u !== myUser) ?? null;
+  const lastPartnerFor = (otherUserId) =>
+    otherUserId ? { userId: otherUserId, roomId, endedAt, transcript: ended?.messages ?? [] } : null;
+
   // …then free BOTH sides so each can start a new search without reconnecting.
   const peerId = state.peerId;
   const peer = peerId ? io.sockets.sockets.get(peerId) : null;
   if (peer && getState(peerId)?.currentRoom === roomId) {
     peer.leave(roomId);
-    setState(peerId, { currentRoom: null, peerId: null, matchState: IDLE });
+    setState(peerId, { currentRoom: null, peerId: null, matchState: IDLE, lastPartner: lastPartnerFor(myUser) });
   }
 
   socket.leave(roomId);
-  setState(socket.id, { currentRoom: null, peerId: null, matchState: IDLE });
+  setState(socket.id, { currentRoom: null, peerId: null, matchState: IDLE, lastPartner: lastPartnerFor(partnerUser) });
 };

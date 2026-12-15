@@ -12,14 +12,22 @@
 import crypto from "crypto";
 import { Token } from "../models/token.model.js";
 import { signAccessToken } from "../utils/jwt.util.js";
+import User from "../models/user.model.js";
+import { assertUserActive } from "../../moderation/policy.js";
 
 const err = (msg, code) => Object.assign(new Error(msg), { code });
 const sha256 = (v) => crypto.createHash("sha256").update(v).digest("hex");
 
 export const REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** Default: look the account up and throw ACCOUNT_SUSPENDED / ACCOUNT_BANNED if restricted. */
+const defaultAssertActive = async (userId) => {
+  assertUserActive(await User.findById(String(userId)).select("suspendedUntil banned").lean());
+};
+
 export function createTokenService({
   TokenModel = Token,
+  assertActive = defaultAssertActive,
   sign = signAccessToken,
   now = () => Date.now(),
   refreshTtlMs = REFRESH_TTL_MS,
@@ -56,6 +64,13 @@ export function createTokenService({
         await TokenModel.deleteMany({ family: seen.family });
       }
       throw err("Invalid or expired refresh token", "REFRESH_TOKEN_INVALID");
+    }
+
+    try {
+      await assertActive(old.userId);
+    } catch (e) {
+      await TokenModel.deleteMany({ family: old.family });   // a restricted account keeps no session
+      throw e;
     }
 
     return {

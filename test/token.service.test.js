@@ -26,7 +26,9 @@ function fakeModel() {
 }
 function setup() {
   const TokenModel = fakeModel(), clock = { t: 1_700_000_000_000 };
-  return { TokenModel, clock, ...createTokenService({ TokenModel, now: () => clock.t, sign: (id) => `access-${id}` }) };
+  const account = { restricted: null };   // set to an error to simulate a suspended/banned account
+  const assertActive = async () => { if (account.restricted) throw account.restricted; };
+  return { TokenModel, clock, account, ...createTokenService({ TokenModel, now: () => clock.t, sign: (id) => `access-${id}`, assertActive }) };
 }
 const invalid = (p) => assert.rejects(p, { code: "REFRESH_TOKEN_INVALID" });
 
@@ -83,4 +85,20 @@ test("logout revokes only this session; revokeAllTokens revokes every device", a
   await revokeAllTokens("u1");
   await invalid(rotateRefreshToken(laptop2));
   assert.equal(await revokeSession(undefined), false);
+});
+
+test("MODERATION: a suspended account cannot refresh, and its whole session is revoked", async () => {
+  const { account, issueRefreshToken, rotateRefreshToken, TokenModel } = setup();
+  const r1 = await issueRefreshToken("u1");
+  account.restricted = Object.assign(new Error("suspended"), { code: "ACCOUNT_SUSPENDED", data: { until: "2030-01-01T00:00:00.000Z" } });
+  await assert.rejects(rotateRefreshToken(r1), (e) => e.code === "ACCOUNT_SUSPENDED" && e.data.until === "2030-01-01T00:00:00.000Z");
+  assert.equal(TokenModel.docs.length, 0, "family deleted: no token survives the restriction");
+  account.restricted = null;                                       // even after the suspension ends the OLD session is gone
+  await invalid(rotateRefreshToken(r1));
+});
+
+test("MODERATION: an account that is not restricted refreshes normally", async () => {
+  const { issueRefreshToken, rotateRefreshToken } = setup();
+  const out = await rotateRefreshToken(await issueRefreshToken("u1"));
+  assert.equal(out.accessToken, "access-u1");
 });

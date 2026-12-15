@@ -13,6 +13,7 @@ import { hashPassword, verifyPassword } from "../utils/hash.util.js";
 import { isAllowedDomain } from "../utils/domain.guard.js";
 import { sendOtp, verifyOtp } from "./otp.service.js";
 import { signAccessToken, issueRefreshToken, revokeAllTokens, revokeSession } from "./token.service.js";
+import { assertUserActive } from "../../moderation/policy.js";
 
 const err = (msg, code) => Object.assign(new Error(msg), { code });
 
@@ -81,6 +82,8 @@ export const login = async ({ email, password }) => {
     await sendOtp(email);
     throw err("Email not verified — OTP resent", "EMAIL_NOT_VERIFIED");
   }
+
+  assertUserActive(user);   // suspended/banned accounts get 403 ACCOUNT_SUSPENDED/ACCOUNT_BANNED with `until`
 
   console.info(`[auth] Login successful for ${email} (userId: ${user._id})`);
   const tokens = await _issueTokenPair(user._id);

@@ -320,6 +320,8 @@ Common codes: `DOMAIN_NOT_ALLOWED`, `EMAIL_EXISTS`, `INVALID_CREDENTIALS`, `EMAI
 | `join-room` | `{ roomId }` | Optional confirmation (server joins both sockets at match time) |
 | `leave-room` | — | Hang up: notifies the peer and frees both sides to search again |
 | `next` | — | Leave the current partner (if any) and search again, atomically. Same cooldown rules as `find-match` |
+| `report-peer` | `{ reason, details?, block? }` (ack) | Report the current partner, or the one from the call that ended < 60 s ago. **The client never names the target.** Ends a live call. Ack: `{ ok, duplicate, blocked, leftCall }` or `{ ok:false, code }` |
+| `block-peer` | — (ack) | Block the current/last partner. Ack: `{ ok, leftCall }` |
 | `cancel-match` | — | Leave the matchmaking queue |
 | `leave-watch-party` | — | Leave the current party (host leaving ends it) |
 | `offer` | `{ offer, roomId, remoteId }` | WebRTC offer (initiator only) |
@@ -441,10 +443,19 @@ tests use in-memory stand-ins for the Mongoose models, so MongoDB's own atomicit
 `error { code: "RATE_LIMITED", retryAfterMs }` and the client retries after that delay. Two people who both
 press Next are not paired with each other again for 2 minutes (rematch cooldown, keyed by account).
 
+## Moderation
+
+Report / block / automatic suspension / admin API, enforced on REST **and** sockets. Design, policy table,
+threat model and known gaps: [`docs/MODERATION.md`](docs/MODERATION.md).
+
+* Socket errors you may receive: `SUSPENDED` / `BANNED` (`until`), `RATE_LIMITED` (`retryAfterMs`)
+* REST: `403 ACCOUNT_SUSPENDED` (`until`) / `403 ACCOUNT_BANNED`
+* Admin: `GET/POST /api/admin/...` (role `admin`). Make an admin by hand: `db.users.updateOne({ email }, { $set: { role: "admin" } })`
+
 ## Known limitations
 
 - Matchmaking, rooms and watch-party state are in memory: single instance only (scaling out needs Redis +
   `@socket.io/redis-adapter`).
 - A dropped socket mid-call ends the call (the socket id changes on reconnect).
-- No report/block UI yet (`blockedUsers` is honoured by matchmaking but nothing writes to it).
+- No video moderation (peer-to-peer by design) and no admin UI yet: see `docs/MODERATION.md`.
 - TURN credentials are static env values; prefer short-lived credentials from your TURN provider.

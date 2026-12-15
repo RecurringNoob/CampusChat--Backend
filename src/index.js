@@ -19,6 +19,9 @@ import { errorHandler } from "./auth/controllers/auth.controller.js";
 import { authConfig as config } from "./auth/config/auth.config.js";
 import { initSocket } from "./socket/index.js";
 import { authLimiter } from "./auth/middleware/rate.limit.middleware.js";
+import { protect } from "./auth/middleware/auth.middleware.js";
+import { moderation } from "./moderation/instance.js";
+import { createAdminRouter } from "./moderation/admin.routes.js";
 
 if (config.isProd && config.demoMode) {
   console.warn("\n⚠️  DEMO_MODE=true in production: email-domain restriction is DISABLED.\n");
@@ -48,6 +51,7 @@ app.use(passport.initialize());
 
 /* ── Routes ── */
 app.use("/api/auth", authLimiter, authRouter);
+app.use("/api/admin", authLimiter, createAdminRouter({ moderation, protect }));   // admin role required
 app.get("/health", (_req, res) => res.status(200).json({ status: "ok" }));
 
 /* ── Error handler (must be last) ── */

@@ -15,6 +15,7 @@
 
 import crypto from "crypto";
 import { getState, setState, getAllSearching } from "../socket.state.js";
+import { startCall } from "../../moderation/callLog.js";
 
 export const MATCH_TIMEOUT_MS    = 30_000;
 export const REMATCH_COOLDOWN_MS = 2 * 60_000;
@@ -81,6 +82,7 @@ const _tryMatch = (socket, io) => {
 
   mine.join(roomId);
   theirs.join(roomId);
+  startCall(roomId, me.userId, best.userId);   // who is in this call (for reports)
 
   setState(socket.id, { matchState: { searching: false, matched: true }, currentRoom: roomId, peerId: best.id });
   setState(best.id,   { matchState: { searching: false, matched: true }, currentRoom: roomId, peerId: socket.id });

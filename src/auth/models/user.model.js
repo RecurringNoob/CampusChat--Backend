@@ -73,6 +73,12 @@ const userSchema = new mongoose.Schema(
     hostingPoints: { type: Number, default: 0 },
     role:          { type: String, enum: ["user", "admin"], default: "user" },
 
+    // === MODERATION (see src/moderation) ===
+    banned:          { type: Boolean, default: false },
+    suspendedUntil:  { type: Date },
+    lastSuspendedAt: { type: Date },        // reports older than this never count again
+    suspensionCount: { type: Number, default: 0 },
+
     // === ACTIVITY ===
     lastActive: { type: Date, default: Date.now },
 
