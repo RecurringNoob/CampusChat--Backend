@@ -318,7 +318,8 @@ Common codes: `DOMAIN_NOT_ALLOWED`, `EMAIL_EXISTS`, `INVALID_CREDENTIALS`, `EMAI
 | `register-meta` | `{ interests: string[], age?, country? }` | Set matchmaking preferences before queuing |
 | `find-match` | — | Enter matchmaking queue |
 | `join-room` | `{ roomId }` | Optional confirmation (server joins both sockets at match time) |
-| `leave-room` | — | Hang up / next: notifies the peer and frees both sides to search again |
+| `leave-room` | — | Hang up: notifies the peer and frees both sides to search again |
+| `next` | — | Leave the current partner (if any) and search again, atomically. Same cooldown rules as `find-match` |
 | `cancel-match` | — | Leave the matchmaking queue |
 | `leave-watch-party` | — | Leave the current party (host leaving ends it) |
 | `offer` | `{ offer, roomId, remoteId }` | WebRTC offer (initiator only) |
@@ -433,6 +434,12 @@ npm test      # node:test; no database needed
 Covers token rotation + reuse detection, OTP lockout, input validation, cookie handling, and the real
 Socket.IO layer (matching, peer-left, chat privacy, room authorisation, watch party, auth). Token/OTP
 tests use in-memory stand-ins for the Mongoose models, so MongoDB's own atomicity is not exercised.
+
+## Search throttling
+
+`find-match` and `next` share a per-socket sliding window (5 per 10 s). Over the limit the server answers
+`error { code: "RATE_LIMITED", retryAfterMs }` and the client retries after that delay. Two people who both
+press Next are not paired with each other again for 2 minutes (rematch cooldown, keyed by account).
 
 ## Known limitations
 

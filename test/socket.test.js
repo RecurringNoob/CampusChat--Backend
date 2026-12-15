@@ -15,7 +15,7 @@ const loadProfile = async (id) => profiles[id] ?? null;
 let server, url, clients = [];
 before(async () => {
   server = http.createServer();
-  initSocket(server, { loadProfile });
+  initSocket(server, { loadProfile, searchLimit: { max: 1000, windowMs: 1000 } }); // effectively unlimited; the limiter has its own test
   await new Promise((r) => server.listen(0, r));
   url = `http://localhost:${server.address().port}`;
 });
@@ -25,8 +25,8 @@ afterEach(async () => { clients.forEach((c) => c.close()); clients = []; await s
 
 const token = (sub, opts = { expiresIn: "15m" }) => jwt.sign({ sub }, process.env.JWT_SECRET, opts);
 
-function client(account, authToken = token(account)) {
-  const s = connect(url, { auth: { token: authToken }, transports: ["websocket"], forceNew: true, reconnection: false });
+function client(account, authToken = token(account), baseUrl = url) {
+  const s = connect(baseUrl, { auth: { token: authToken }, transports: ["websocket"], forceNew: true, reconnection: false });
   s.ev = []; s.account = account;
   s.onAny((e, p) => s.ev.push([e, p]));
   s.got = (e) => s.ev.filter(([n]) => n === e).map(([, p]) => p);
@@ -185,4 +185,71 @@ test("REGRESSION: NODE_ENV=development alone does NOT bypass socket auth (needs 
     const s = await client("x", "garbage");
     assert.ok(s.connected, "explicit opt-in still works for local development");
   } finally { process.env.NODE_ENV = prev; delete process.env.SOCKET_DEV_BYPASS; }
+});
+
+/* ───────────── "Next" ───────────── */
+
+test("next: old partner is told, caller is re-queued atomically and matches the waiting third user", async () => {
+  const [a, b, c] = [await client("u1"), await client("u2"), await client("u3")];
+  await pair(a, b);
+  c.emit("find-match"); await sleep(60);                  // c is waiting
+  a.emit("next"); await sleep(200);
+  assert.equal(b.got("peer-left").length, 1, "old partner is notified");
+  assert.equal(a.got("match-found").length, 2, "a got a second match");
+  assert.equal(a.got("match-found")[1].remoteId, c.id);
+  assert.equal(c.got("match-found")[0].remoteId, a.id);
+});
+
+test("next works from any state: idle behaves like find-match; searching restarts the search", async () => {
+  const [a, b] = [await client("u1"), await client("u2")];
+  a.emit("next"); await sleep(60);                        // idle -> searching
+  b.emit("next"); await sleep(150);
+  assert.equal(a.got("match-found").length, 1);
+  assert.equal(b.got("match-found").length, 1);
+  const c = await client("u3");
+  c.emit("find-match"); await sleep(40);
+  c.emit("next"); await sleep(60);                        // already searching: restart, no crash, no error
+  assert.equal(c.got("error").length, 0);
+});
+
+test("two people who both press Next are NOT paired again (cooldown), and still match someone else", async () => {
+  const [a, b] = [await client("u1"), await client("u2")];
+  await pair(a, b);
+  a.emit("next"); b.emit("next"); await sleep(300);
+  assert.equal(a.got("match-found").length, 1, "a was not re-paired with b");
+  assert.equal(b.got("match-found").length, 1, "b was not re-paired with a");
+  const c = await client("u3");
+  c.emit("find-match"); await sleep(200);
+  assert.equal(c.got("match-found").length, 1, "a newcomer pairs with whoever waited longest");
+});
+
+test("search rate limit: a burst is throttled with RATE_LIMITED + retryAfterMs; normal re-searching is not", async () => {
+  const limited = http.createServer();
+  initSocket(limited, { loadProfile, searchLimit: { max: 2, windowMs: 500 } });
+  await new Promise((r) => limited.listen(0, r));
+  const u = `http://localhost:${limited.address().port}`;
+  try {
+    const a = await client("rl1", token("rl1"), u);
+    a.emit("next"); a.emit("find-match"); a.emit("next"); a.emit("next"); await sleep(120);
+    const errs = a.got("error").filter((e) => e.code === "RATE_LIMITED");
+    assert.equal(errs.length, 2, "3rd and 4th request in the window are refused");
+    assert.ok(errs[0].retryAfterMs > 0 && errs[0].retryAfterMs <= 500, `retryAfterMs=${errs[0].retryAfterMs}`);
+    await sleep(errs[0].retryAfterMs + 50);                       // exactly what the client does
+    a.emit("next"); await sleep(100);
+    assert.equal(a.got("error").filter((e) => e.code === "RATE_LIMITED").length, 2, "allowed again after retryAfterMs");
+  } finally { clients.forEach((c) => c.close()); clients = []; limited.closeAllConnections?.(); limited.close(); }
+});
+
+test("with the DEFAULT limits, hang up and search again straight away is never throttled", async () => {
+  const dflt = http.createServer();
+  initSocket(dflt, { loadProfile });                             // real defaults: 5 searches / 10 s
+  await new Promise((r) => dflt.listen(0, r));
+  const u = `http://localhost:${dflt.address().port}`;
+  try {
+    const [a, b] = [await client("d1", token("d1"), u), await client("d2", token("d2"), u)];
+    a.emit("find-match"); await sleep(30); b.emit("find-match"); await sleep(100);
+    a.emit("leave-room"); await sleep(30);
+    a.emit("find-match"); a.emit("next"); await sleep(100);       // 3 searches in well under a second
+    assert.equal(a.got("error").length, 0);
+  } finally { clients.forEach((c) => c.close()); clients = []; dflt.closeAllConnections?.(); dflt.close(); }
 });
