@@ -31,7 +31,7 @@ The REST and Socket subsystems share JWT infrastructure — the same `verifyAcce
 | Auth | JWT (jsonwebtoken) + Passport.js |
 | OAuth | Google OAuth 2.0 (passport-google-oauth20) |
 | Password hashing | bcrypt |
-| Email | Resend API |
+| Email | SMTP via nodemailer (`config/mailer.js`). `config/resend.js` exists but is not wired in |
 | Rate limiting | express-rate-limit |
 
 ---
@@ -40,9 +40,9 @@ The REST and Socket subsystems share JWT infrastructure — the same `verifyAcce
 
 ### Prerequisites
 
-- Node.js 18+
+- Node.js 22+ (the test runner uses glob support)
 - MongoDB instance (local or Atlas)
-- Resend account (for OTP emails)
+- An SMTP account (e.g. Gmail app password) for OTP emails
 - Google OAuth credentials (for social login)
 
 ### Installation
@@ -62,7 +62,8 @@ Create a `.env` file in the project root. The server will crash immediately on s
 JWT_SECRET=your_jwt_secret
 JWT_REFRESH_SECRET=your_refresh_secret
 MONGO_URI=mongodb://localhost:27017/campuschat
-RESEND_API_KEY=re_xxxxxxxxxxxx
+SMTP_MAIL=you@gmail.com
+SMTP_PASS=app-password
 GOOGLE_CLIENT_ID=your_google_client_id
 GOOGLE_CLIENT_SECRET=your_google_client_secret
 GOOGLE_CALLBACK_URL=http://localhost:5000/api/auth/google/callback
@@ -93,7 +94,6 @@ npm start
 ```
 index.js                          ← entry point
 src/
-  env.validate.js                 ← fail-fast env check (runs before anything else)
   models/
     User.js                       ← Mongoose user schema
   auth/
@@ -102,13 +102,13 @@ src/
     config/
       auth.config.js              ← JWT secrets, OTP TTL, allowed domains, OAuth creds
       passport.js                 ← JWT strategy + Google OAuth strategy
-      resend.js                   ← Resend email client
+      resend.js                   ← Resend client (currently unused)
     middlewares/
       auth.middleware.js          ← protect / optionalAuth route guards
       rate-limit.middleware.js    ← authLimiter + otpLimiter
     models/
       otp.model.js                ← OTP document (TTL-indexed, auto-expires)
-      token.model.js              ← Refresh token store (hashed, prefix-indexed)
+      token.model.js              ← Refresh token store (SHA-256 hashed, session "family", reuse detection)
     services/
       auth.service.js             ← register, login, verifyEmail, oauthLogin, logout, resendOtp
       otp.service.js              ← sendOtp, verifyOtp
@@ -140,7 +140,7 @@ socket/
 
 ## Boot Sequence
 
-1. `env.validate.js` runs — crashes immediately if any required env var is missing
+1. `auth.config.js` validates required env vars on import — crashes immediately if any is missing
 2. Express app + HTTP server created
 3. Middleware attached: `express.json()`, `passport.initialize()`
 4. `authLimiter` + auth router mounted at `/api/auth`
@@ -163,7 +163,7 @@ POST /api/auth/register
   → create User (isVerified: false)
   → generate 6-digit OTP (crypto.randomInt)
   → hash OTP and store with TTL
-  → send plain OTP via Resend email
+  → send plain OTP via SMTP email
 
 POST /api/auth/verify-otp          [rate limited: 5 req / 10 min]
   → find OTP document by email
@@ -171,7 +171,7 @@ POST /api/auth/verify-otp          [rate limited: 5 req / 10 min]
   → bcrypt.compare (constant-time)
   → delete OTP (single-use)
   → mark user isVerified: true
-  → issue access token (JWT, 3d) + refresh token (opaque, hashed)
+  → issue access token (JWT, `ACCESS_TOKEN_TTL`, default 1h) + refresh token (opaque, hashed)
   ← { accessToken } in body + refreshToken in httpOnly cookie
 ```
 
@@ -191,8 +191,8 @@ POST /api/auth/login
 ```
 POST /api/auth/refresh
   → read refreshToken from httpOnly cookie
-  → extract 16-char prefix for indexed DB lookup
-  → bcrypt.compare against matched candidates
+  → SHA-256 the token, atomically claim it (used:false → true)
+  → if it was already used (past a 10s grace window) → revoke the whole session family
   → delete old token (rotation — old token immediately invalidated)
   → issue new access token + refresh token
   ← { accessToken } + new cookie
@@ -214,8 +214,8 @@ GET /api/auth/google/callback
 
 ### JWT Architecture
 
-- **Access token** — short-lived (3d) JWT. Sent as `Authorization: Bearer <token>` on REST calls and as `socket.handshake.auth.token` for WebSocket auth.
-- **Refresh token** — opaque 128-hex-char random string. Only the bcrypt hash is stored in MongoDB. The first 16 chars are stored plaintext as a lookup prefix to avoid full-collection bcrypt scans.
+- **Access token** — short-lived JWT (`ACCESS_TOKEN_TTL`, default 1h; use 15m once refresh is verified in production). Sent as `Authorization: Bearer <token>` on REST calls and as `socket.handshake.auth.token` for WebSocket auth.
+- **Refresh token** — opaque 128-hex-char random string. Only its SHA-256 hash is stored (512-bit random tokens do not need a slow hash). Each login is a *family*; rotated tokens are kept until expiry so a replay can be detected and the family revoked.
 - **Shared verification** — both REST (Passport JWT strategy) and Socket.IO (socket auth middleware) call the same `verifyAccessToken()` from `jwt.util.js`.
 
 ---
@@ -250,7 +250,7 @@ Client emits "find-match"
       4. mark both matched
   → emit "match-found" to both: { roomId, remoteId, initiator }
 
-Both clients emit "join-room" immediately
+The server already joined both sockets to the room; "join-room" is an optional confirmation
   → socket.join(roomId)
 
 Initiator creates RTCPeerConnection and begins signaling
@@ -317,7 +317,10 @@ Common codes: `DOMAIN_NOT_ALLOWED`, `EMAIL_EXISTS`, `INVALID_CREDENTIALS`, `EMAI
 |---|---|---|
 | `register-meta` | `{ interests: string[], age?, country? }` | Set matchmaking preferences before queuing |
 | `find-match` | — | Enter matchmaking queue |
-| `join-room` | `{ roomId }` | Must emit immediately after receiving `match-found` |
+| `join-room` | `{ roomId }` | Optional confirmation (server joins both sockets at match time) |
+| `leave-room` | — | Hang up / next: notifies the peer and frees both sides to search again |
+| `cancel-match` | — | Leave the matchmaking queue |
+| `leave-watch-party` | — | Leave the current party (host leaving ends it) |
 | `offer` | `{ offer, roomId, remoteId }` | WebRTC offer (initiator only) |
 | `answer` | `{ answer, remoteId, roomId }` | WebRTC answer |
 | `ice-candidate` | `{ candidate, remoteId, roomId }` | ICE candidate |
@@ -331,7 +334,7 @@ Common codes: `DOMAIN_NOT_ALLOWED`, `EMAIL_EXISTS`, `INVALID_CREDENTIALS`, `EMAI
 
 | Event | Payload | Description |
 |---|---|---|
-| `match-found` | `{ roomId, remoteId, initiator: boolean }` | Match found; emit `join-room` immediately |
+| `match-found` | `{ roomId, remoteId, initiator: boolean }` | Match found; both sockets are already in the room |
 | `match-timeout` | — | No match found within 30 seconds |
 | `offer` | `{ offer, roomId, remoteId }` | Relayed WebRTC offer |
 | `answer` | `{ answer, remoteId }` | Relayed WebRTC answer |
@@ -339,7 +342,7 @@ Common codes: `DOMAIN_NOT_ALLOWED`, `EMAIL_EXISTS`, `INVALID_CREDENTIALS`, `EMAI
 | `chat-message` | `{ message: { text }, user }` | Broadcast chat message |
 | `peer-left` | `{ remoteId }` | Peer disconnected |
 | `sync-state` | `{ hostId, isHost, state: { isPlaying, currentTime } }` | Watch party initial sync |
-| `state-updated` | `{ isPlaying, currentTime }` | Watch party playback change |
+| `play` / `pause` / `seek` | `{ time }` | Watch party playback change (host → guests) |
 | `party-ended` | — | Host left; party terminated |
 | `error` | `{ code, message }` | Validation or room error |
 
@@ -381,23 +384,60 @@ Common codes: `DOMAIN_NOT_ALLOWED`, `EMAIL_EXISTS`, `INVALID_CREDENTIALS`, `EMAI
 | Field | Notes |
 |---|---|
 | `userId` | ref to User |
-| `token` | bcrypt hash of the raw refresh token |
-| `prefix` | first 16 hex chars — plaintext, indexed for fast lookup |
+| `tokenHash` | SHA-256 of the raw refresh token (unique) |
+| `family` | session id shared by every rotation of one login |
+| `used` / `usedAt` | set on rotation; a later replay revokes the family |
 | `expiresAt` | TTL index — MongoDB auto-deletes expired tokens |
 
 ---
 
 ## Key Design Decisions
 
-- **Prefix-indexed refresh tokens** — storing the first 16 hex chars of the refresh token as a plaintext lookup key means `rotateRefreshToken` only bcrypt-compares the (usually one) token matching that prefix, avoiding full-collection scans.
+- **Refresh-token families + reuse detection** — tokens are one-time-use and hashed with SHA-256; replaying a rotated token revokes the whole session.
 - **OTP hashed at rest** — OTPs are hashed with bcrypt before storage. Verification uses `bcrypt.compare` for constant-time comparison. OTPs are deleted immediately after successful verification (single-use).
 - **Single shared JWT utility** — `jwt.util.js` is the only file shared across REST and Socket subsystems. All other logic is fully isolated to its domain.
 - **Single state source** — `socket.state.js` is the only module that owns in-memory socket state. No handler or service maintains its own Map.
 - **Two-phase matchmaking claim** — after selecting a candidate, the match service clears both timeouts and then re-verifies both sides are still searching before marking them matched. This eliminates the race condition window between selection and commitment.
-- **Fail-fast env validation** — `env.validate.js` is the very first import in `index.js`. The process exits before any server infrastructure is created if the environment is incomplete.
+- **Fail-fast env validation** — `auth.config.js` exits at import time if a required variable is missing.
 
 ---
 
 ## License
 
 MIT
+
+---
+
+## Security model & operational notes
+
+- **Input validation** — every auth route validates *types* before touching the database
+  (`middleware/validate.middleware.js`), so `{"email": {"$ne": null}}` style bodies are rejected.
+- **Rate limits** — per-IP limits are generous because a whole campus shares one public IP (NAT);
+  the tight limits (login, register, OTP verify/resend) are keyed by the target **email**.
+- **OTP** — attempts are counted atomically; the code is burned after 5 tries.
+- **Registration domain** — restricted to `ALLOWED_EMAIL_DOMAINS` unless `DEMO_MODE=true`.
+- **Sockets** — JWT checked on every connection (`AUTH_EXPIRED` vs `INVALID_TOKEN`); the dev bypass needs
+  `NODE_ENV=development` **and** `SOCKET_DEV_BYPASS=true`; signalling and chat are authorised against the
+  server-assigned room/peer; chat never reveals the sender's identity; `leaveRoom` runs on `disconnecting`
+  (rooms are already empty by `disconnect`).
+- **Cookie** — httpOnly, path-scoped to `/api/auth`, `SameSite=None; Secure` in production (cross-site
+  deployments). Safari/ITP may still block third-party cookies; a shared parent domain
+  (`app.example.com` + `api.example.com`, `COOKIE_SAMESITE=lax`) is the robust fix.
+
+## Tests
+
+```bash
+npm test      # node:test; no database needed
+```
+
+Covers token rotation + reuse detection, OTP lockout, input validation, cookie handling, and the real
+Socket.IO layer (matching, peer-left, chat privacy, room authorisation, watch party, auth). Token/OTP
+tests use in-memory stand-ins for the Mongoose models, so MongoDB's own atomicity is not exercised.
+
+## Known limitations
+
+- Matchmaking, rooms and watch-party state are in memory: single instance only (scaling out needs Redis +
+  `@socket.io/redis-adapter`).
+- A dropped socket mid-call ends the call (the socket id changes on reconnect).
+- No report/block UI yet (`blockedUsers` is honoured by matchmaking but nothing writes to it).
+- TURN credentials are static env values; prefer short-lived credentials from your TURN provider.

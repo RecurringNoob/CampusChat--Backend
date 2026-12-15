@@ -24,12 +24,38 @@ if (missing.length) {
   process.exit(1);
 }
 
+const isProd = process.env.NODE_ENV === "production";
+
 // Optional with defaults
 const ALLOWED_EMAIL_DOMAINS = (process.env.ALLOWED_EMAIL_DOMAINS ?? "lnmiit.ac.in")
   .split(",")
   .map((d) => d.trim().toLowerCase());
 
+// Cross-site deployments (netlify.app -> onrender.com) need SameSite=None for the refresh
+// cookie to be sent at all. If frontend and API share one registrable domain
+// (app.example.com + api.example.com) set COOKIE_SAMESITE=lax.
+const COOKIE_SAMESITE = (process.env.COOKIE_SAMESITE ?? (isProd ? "none" : "lax")).toLowerCase();
+
+// Browsers may call us from several origins (comma separated). Falls back to FRONTEND_URL.
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ?? process.env.FRONTEND_URL)
+  .split(",")
+  .map((o) => o.trim().replace(/\/$/, ""))
+  .filter(Boolean);
+
 export const authConfig = {
+  isProd,
+  // DEMO_MODE=true disables the email-domain restriction (open registration).
+  // Default is OFF so that production is restricted to ALLOWED_EMAIL_DOMAINS.
+  demoMode: process.env.DEMO_MODE === "true",
+  allowedOrigins: ALLOWED_ORIGINS,
+
+  cookie: {
+    httpOnly: true,
+    sameSite: COOKIE_SAMESITE,
+    secure: isProd || COOKIE_SAMESITE === "none", // SameSite=None requires Secure
+    path: "/api/auth",                             // only sent to auth routes
+  },
+
   // Server
   port: process.env.PORT ?? 5000,
   frontendUrl: process.env.FRONTEND_URL,
@@ -41,7 +67,8 @@ export const authConfig = {
   jwt: {
     accessSecret: process.env.JWT_SECRET,
     refreshSecret: process.env.JWT_REFRESH_SECRET,
-    accessExpiresIn: "3d",
+    // Keep short once silent refresh is verified in production (e.g. 15m).
+    accessExpiresIn: process.env.ACCESS_TOKEN_TTL ?? "1h",
     refreshExpiresIn: "7d",
   },
 

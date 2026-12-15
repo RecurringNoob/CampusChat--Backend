@@ -1,75 +1,84 @@
 /**
  * socket/events.js
  *
- * Registers all socket events in lifecycle order:
+ * Lifecycle:
+ *   connect → find-match → match-found (server already put both in the room)
+ *           → [join-room: optional confirmation] → offer / answer / ice-candidate
+ *           → chat-message → leave-room (hang up / next) | disconnecting
  *
- *   CONNECTED → MATCHMAKING → MATCHED → WEBRTC_CONNECTING → CONNECTED_CALL
- *
- *   connect
- *     ↓ register-meta          (optional, before find-match)
- *     ↓ find-match
- *     ↓ match-found            (server → client)
- *     ↓ join-room              (client → server, after match-found)
- *     ↓ offer / answer / ice-candidate
- *     ↓ chat-message / screenshare
- *     ↓ disconnect
+ * The matching profile (interests, blocked users) is loaded from the database on
+ * "find-match"; client-sent "register-meta" interests are only a fallback.
  */
 
-import { enqueueMatch, cleanupMatch, registerMeta } from "./services/match.service.js";
-import { joinRoom, leaveRoom }                       from "./services/room.service.js";
-import { deleteState }                               from "./socket.state.js";
-import { webrtcHandler }                             from "./handlers/webrtc.handler.js";
-import { chatHandler }                               from "./handlers/chat.handler.js";
-import { watchPartyHandler }                         from "./handlers/watchparty.handler.js";
-import { validateMeta, validateRoomId }              from "./utils/validate.js";
+import { enqueueMatch, cleanupMatch, registerMeta, setBlocked } from "./services/match.service.js";
+import { joinRoom, leaveRoom }                                 from "./services/room.service.js";
+import { leaveParty }                                          from "./services/watchparty.service.js";
+import { deleteState, getState }                               from "./socket.state.js";
+import { webrtcHandler }                                       from "./handlers/webrtc.handler.js";
+import { chatHandler }                                         from "./handlers/chat.handler.js";
+import { watchPartyHandler }                                   from "./handlers/watchparty.handler.js";
+import { validateMeta, validateRoomId }                        from "./utils/validate.js";
+import { debug }                                               from "./utils/debug.js";
 
-export const registerSocketEvents = (io, socket) => {
+export const defaultLoadProfile = async (userId) => {
+  const { default: User } = await import("../auth/models/user.model.js");
+  return User.findById(userId).select("interests blockedUsers").lean();
+};
 
-  /* ── Phase 1: CONNECTED ── */
-  // socket state already initialized in index.js after connection
+export const registerSocketEvents = (io, socket, { loadProfile = defaultLoadProfile } = {}) => {
 
-
-  /* ── Phase 2: MATCHMAKING ── */
+  /* ── Matchmaking ── */
 
   socket.on("register-meta", (meta) => {
-      console.log('[register-meta] received from:', socket.id, '| meta:', meta);
-
     const { ok, error } = validateMeta(meta);
     if (!ok) return socket.emit("error", { code: "INVALID_META", message: error });
     registerMeta(socket.id, meta);
   });
 
-  socket.on("find-match", () => {
-      console.log('[find-match] received from:', socket.id);
+  socket.on("find-match", async () => {
+    try {
+      const profile = await loadProfile(socket.user?.id);
+      if (profile) {
+        if (profile.interests?.length) registerMeta(socket.id, { ...getState(socket.id)?.meta, interests: profile.interests });
+        setBlocked(socket.id, profile.blockedUsers ?? []);
+      }
+    } catch (err) {
+      debug("[find-match] profile load failed:", err.message); // match without a profile
+    }
     enqueueMatch(socket, io);
   });
 
+  socket.on("cancel-match", () => cleanupMatch(socket.id));
 
-  /* ── Phase 3: MATCHED → join room ── */
-  // Client must emit join-room immediately after receiving match-found.
-  // This puts the socket into the Socket.IO room so all subsequent
-  // security checks (socket.rooms.has) pass correctly.
+  /* ── Room ── */
 
-  socket.on("join-room", ({ roomId }) => {
-     console.log(`[join-room] ${socket.id} joining ${roomId}`);
+  socket.on("join-room", ({ roomId } = {}) => {
     const { ok, error } = validateRoomId(roomId);
     if (!ok) return socket.emit("error", { code: "INVALID_ROOM", message: error });
     joinRoom(socket, io, roomId);
   });
 
-
-  /* ── Phase 4 & 5: WEBRTC_CONNECTING + CONNECTED_CALL ── */
+  // Hang up / "next": frees this socket AND its peer to search again without reconnecting.
+  socket.on("leave-room", () => {
+    cleanupMatch(socket.id);
+    leaveRoom(socket, io);
+  });
 
   webrtcHandler(socket, io);
   chatHandler(socket, io);
   watchPartyHandler(socket, io);
 
+  /* ── Teardown ──
+   * "disconnecting" fires while the socket is still in its rooms; "disconnect" fires after
+   * Socket.IO has removed it from all of them (so peers can no longer be notified there). */
 
-  /* ── Disconnect: full cleanup in reverse order ── */
+  socket.on("disconnecting", () => {
+    leaveRoom(socket, io);
+    leaveParty(socket, io);
+  });
 
   socket.on("disconnect", () => {
-    cleanupMatch(socket.id, io);   // cancel queue / timeout
-    leaveRoom(socket, io);         // notify peer, clean room ownership
-    deleteState(socket.id);        // remove socket state entry
+    cleanupMatch(socket.id);
+    deleteState(socket.id);
   });
 };

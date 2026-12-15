@@ -22,7 +22,9 @@ export const initSocketState = (socket) => {
   sockets.set(socket.id, {
     id: socket.id,
     user: socket.user ?? null,
+    userId: socket.user?.id ?? null,   // account id (not the socket id)
     meta: null,
+    blocked: new Set(),               // account ids this user has blocked
     matchState: { searching: false, matched: false },
     currentRoom: null,
     peerId: null,

@@ -1,67 +1,84 @@
 /**
  * src/auth/services/token.service.js
  *
- * Improvements:
- *  - Refresh token lookup uses a stored prefix (first 16 hex chars) as a fast
- *    index so we only bcrypt-compare against a tiny subset of records instead
- *    of every unexpired token in the DB. O(n) bcrypt scan → O(1) index lookup.
- *  - Token model must now include a `prefix` field (see token.model.js).
+ *  - Lookup by SHA-256 hash (exact index hit; bcrypt is pointless for 512-bit random tokens).
+ *  - Rotation is an atomic claim (findOneAndUpdate used:false -> true), so concurrent
+ *    refreshes can't both succeed.
+ *  - Reuse detection: replaying an already-rotated token revokes the whole session family
+ *    (unless it happens within a short grace window, e.g. two tabs refreshing together).
+ *  - createTokenService() takes its dependencies so it can be unit-tested without MongoDB.
  */
 
-import jwt       from "jsonwebtoken";
-import crypto    from "crypto";
+import crypto from "crypto";
 import { Token } from "../models/token.model.js";
-import { hashToken, verifyToken } from "../utils/hash.util.js";
-import { authConfig } from "../config/auth.config.js";
+import { signAccessToken } from "../utils/jwt.util.js";
 
-/* ── Access token (short-lived JWT) ── */
-export const signAccessToken = (userId) =>
- jwt.sign({ sub: userId }, authConfig.jwt.accessSecret, {
-  expiresIn: authConfig.jwt.accessExpiresIn,
-});
+const err = (msg, code) => Object.assign(new Error(msg), { code });
+const sha256 = (v) => crypto.createHash("sha256").update(v).digest("hex");
 
-/* ── Refresh token (opaque random string, hashed at rest) ── */
-export const issueRefreshToken = async (userId) => {
-  const raw    = crypto.randomBytes(64).toString("hex");
-  const hash   = await hashToken(raw);
-  const prefix = raw.slice(0, 16); // non-secret lookup hint
+export const REFRESH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-  const expiresAt = new Date();
-  expiresAt.setDate(expiresAt.getDate() + 7);
+export function createTokenService({
+  TokenModel = Token,
+  sign = signAccessToken,
+  now = () => Date.now(),
+  refreshTtlMs = REFRESH_TTL_MS,
+  reuseGraceMs = 10_000,
+} = {}) {
+  const issueRefreshToken = async (userId, family = crypto.randomUUID()) => {
+    const raw = crypto.randomBytes(64).toString("hex"); // 128 hex chars
+    await TokenModel.create({
+      userId,
+      family,
+      tokenHash: sha256(raw),
+      expiresAt: new Date(now() + refreshTtlMs),
+    });
+    return raw;
+  };
 
-  await Token.create({ userId, token: hash, prefix, expiresAt });
-  return raw;
-};
-
-/* ── Rotate: validate old RT, issue new pair ── */
-export const rotateRefreshToken = async (raw) => {
-  if (typeof raw !== "string" || raw.length < 16) {
-    throw Object.assign(new Error("Invalid refresh token"), { code: "REFRESH_TOKEN_INVALID" });
-  }
-
-  const prefix = raw.slice(0, 16);
-
-  // Only compare tokens that share the prefix — typically just one record
-  const candidates = await Token.find({ prefix, expiresAt: { $gt: new Date() } });
-
-  let matched = null;
-  for (const record of candidates) {
-    if (await verifyToken(raw, record.token)) {
-      matched = record;
-      break;
+  const rotateRefreshToken = async (raw) => {
+    if (typeof raw !== "string" || raw.length !== 128) {
+      throw err("Invalid refresh token", "REFRESH_TOKEN_INVALID");
     }
-  }
+    const tokenHash = sha256(raw);
+    const t = new Date(now());
 
-  if (!matched) {
-    throw Object.assign(new Error("Invalid or expired refresh token"), { code: "REFRESH_TOKEN_INVALID" });
-  }
+    const old = await TokenModel.findOneAndUpdate(
+      { tokenHash, used: false, expiresAt: { $gt: t } },
+      { $set: { used: true, usedAt: t } }
+    );
 
-  await matched.deleteOne(); // revoke used token (rotation)
+    if (!old) {
+      // Unknown / expired / already used. Already-used past the grace window = replay
+      // of a stolen token -> kill the family so the thief AND the victim must re-login.
+      const seen = await TokenModel.findOne({ tokenHash });
+      if (seen?.used && now() - new Date(seen.usedAt).getTime() > reuseGraceMs) {
+        await TokenModel.deleteMany({ family: seen.family });
+      }
+      throw err("Invalid or expired refresh token", "REFRESH_TOKEN_INVALID");
+    }
 
-  const accessToken  = signAccessToken(matched.userId);
-  const refreshToken = await issueRefreshToken(matched.userId);
-  return { accessToken, refreshToken };
-};
+    return {
+      accessToken: sign(old.userId),
+      refreshToken: await issueRefreshToken(old.userId, old.family),
+    };
+  };
 
-/* ── Revoke all refresh tokens for a user (logout) ── */
-export const revokeAllTokens = (userId) => Token.deleteMany({ userId });
+  /** Logout of ONE session (the family this refresh token belongs to). */
+  const revokeSession = async (raw) => {
+    if (typeof raw !== "string") return false;
+    const seen = await TokenModel.findOne({ tokenHash: sha256(raw) });
+    if (!seen) return false;
+    await TokenModel.deleteMany({ family: seen.family });
+    return true;
+  };
+
+  /** Logout everywhere. */
+  const revokeAllTokens = (userId) => TokenModel.deleteMany({ userId });
+
+  return { issueRefreshToken, rotateRefreshToken, revokeSession, revokeAllTokens };
+}
+
+const defaultService = createTokenService();
+export const { issueRefreshToken, rotateRefreshToken, revokeSession, revokeAllTokens } = defaultService;
+export { signAccessToken };

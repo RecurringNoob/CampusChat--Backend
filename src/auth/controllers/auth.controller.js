@@ -10,7 +10,8 @@
  */
 
 import * as authService           from "../services/auth.service.js";
-import { rotateRefreshToken }     from "../services/token.service.js";
+import { rotateRefreshToken, REFRESH_TTL_MS } from "../services/token.service.js";
+import { authConfig }           from "../config/auth.config.js";
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
 
@@ -26,11 +27,18 @@ const ERROR_STATUS = {
   USER_NOT_FOUND:        404,
   ALREADY_VERIFIED:      400,
   REFRESH_TOKEN_INVALID: 401,
+  OTP_LOCKED:            429,
+  INVALID_INPUT:         400,
 };
 
 export const errorHandler = (err, _req, res, _next) => {
-  const status = ERROR_STATUS[err.code] ?? 500;
-  res.status(status).json({ error: err.message, code: err.code ?? "INTERNAL_ERROR" });
+  const status = ERROR_STATUS[err.code];
+  if (!status) {
+    // Unknown error: log it, but never leak internals (DB messages, stack hints) to clients.
+    console.error("[error]", err);
+    return res.status(500).json({ error: "Internal server error", code: "INTERNAL_ERROR" });
+  }
+  res.status(status).json({ error: err.message, code: err.code });
 };
 
 export const register = wrap(async (req, res) => {
@@ -49,16 +57,20 @@ export const login = wrap(async (req, res) => {
 });
 
 export const refresh = wrap(async (req, res) => {
-  // Support both cookie-based and body-based refresh tokens for flexibility
+  // httpOnly cookie (needs cookie-parser). Body fallback kept for non-browser clients.
   const refreshToken = req.cookies?.refreshToken ?? req.body?.refreshToken;
-  if (!refreshToken) return res.status(400).json({ error: "refreshToken required" });
-  const tokens = await rotateRefreshToken(refreshToken);
-  _sendTokens(res, tokens);
+  if (!refreshToken) return res.status(400).json({ error: "refreshToken required", code: "INVALID_INPUT" });
+  try {
+    _sendTokens(res, await rotateRefreshToken(refreshToken));
+  } catch (e) {
+    res.clearCookie("refreshToken", authConfig.cookie); // stale cookie: stop sending it
+    throw e;
+  }
 });
 
 export const logout = wrap(async (req, res) => {
-  await authService.logout(req.user._id);
-  res.clearCookie("refreshToken");
+  await authService.logout(req.user._id, req.cookies?.refreshToken);
+  res.clearCookie("refreshToken", authConfig.cookie);
   res.json({ message: "Logged out" });
 });
 
@@ -76,12 +88,7 @@ export const googleCallback = wrap(async (req, res) => {
   const { accessToken, refreshToken } = await authService.oauthLogin(req.user._id);
 
   // Refresh token → httpOnly cookie (never visible to JS)
-  res.cookie("refreshToken", refreshToken, {
-    httpOnly: true,
-    secure:   process.env.NODE_ENV === "production",
-    sameSite: "lax",
-    maxAge:   7 * 24 * 60 * 60 * 1000, // 7 days in ms
-  });
+  res.cookie("refreshToken", refreshToken, { ...authConfig.cookie, maxAge: REFRESH_TTL_MS });
 
   // Access token → URL fragment (not query string — fragments aren't sent to servers)
   res.redirect(`${process.env.FRONTEND_URL}/auth/callback#accessToken=${accessToken}`);
@@ -98,11 +105,6 @@ export const googleFailure = (_req, res) => {
  * This keeps the refresh token out of JS-accessible storage.
  */
 const _sendTokens = (res, { accessToken, refreshToken }) => {
-  res.cookie("refreshToken", refreshToken, {
-    httpOnly: true,
-    secure:   process.env.NODE_ENV === "production",
-    sameSite: "lax",
-    maxAge:   7 * 24 * 60 * 60 * 1000,
-  });
+  res.cookie("refreshToken", refreshToken, { ...authConfig.cookie, maxAge: REFRESH_TTL_MS });
   res.json({ accessToken });
 };

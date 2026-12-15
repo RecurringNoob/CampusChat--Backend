@@ -2,7 +2,7 @@
  socket/handler/watchparty.handler.js
  */
 
-import { joinParty, updateParty } from "../services/watchparty.service.js";
+import { joinParty, updateParty, leaveParty } from "../services/watchparty.service.js";
 import { validateTime, validatePartyId } from "../utils/validate.js";
 
 const guard = (socket, partyId) => {
@@ -14,36 +14,23 @@ const guard = (socket, partyId) => {
 
 export const watchPartyHandler = (socket, io) => {
 
-  socket.on("join-watch-party", ({ partyId }) => {
+  socket.on("join-watch-party", ({ partyId } = {}) => {
     const { ok, error } = validatePartyId(partyId);
     if (!ok) return socket.emit("error", { code: "INVALID_PARTY", message: error });
     joinParty(socket, partyId, io);
   });
 
-  socket.on("play", ({ partyId, time }) => {
+  socket.on("leave-watch-party", () => leaveParty(socket, io));
+
+  const control = (event, data) => ({ partyId, time } = {}) => {
     if (!guard(socket, partyId)) return;
     const { ok, error } = validateTime(time);
     if (!ok) return socket.emit("error", { code: "INVALID_TIME", message: error });
 
-    const updated = updateParty(partyId, { isPlaying: true, currentTime: time }, socket, io);
-    if (updated) socket.to(partyId).emit("play", { time });
-  });
+    if (updateParty(partyId, data(time), socket)) socket.to(partyId).emit(event, { time });
+  };
 
-  socket.on("pause", ({ partyId, time }) => {
-    if (!guard(socket, partyId)) return;
-    const { ok, error } = validateTime(time);
-    if (!ok) return socket.emit("error", { code: "INVALID_TIME", message: error });
-
-    const updated = updateParty(partyId, { isPlaying: false, currentTime: time }, socket, io);
-    if (updated) socket.to(partyId).emit("pause", { time });
-  });
-
-  socket.on("seek", ({ partyId, time }) => {
-    if (!guard(socket, partyId)) return;
-    const { ok, error } = validateTime(time);
-    if (!ok) return socket.emit("error", { code: "INVALID_TIME", message: error });
-
-    const updated = updateParty(partyId, { currentTime: time }, socket, io);
-    if (updated) socket.to(partyId).emit("seek", { time });
-  });
+  socket.on("play",  control("play",  (t) => ({ isPlaying: true,  currentTime: t })));
+  socket.on("pause", control("pause", (t) => ({ isPlaying: false, currentTime: t })));
+  socket.on("seek",  control("seek",  (t) => ({ currentTime: t })));
 };

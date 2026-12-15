@@ -12,7 +12,7 @@ import User from "../models/user.model.js";
 import { hashPassword, verifyPassword } from "../utils/hash.util.js";
 import { isAllowedDomain } from "../utils/domain.guard.js";
 import { sendOtp, verifyOtp } from "./otp.service.js";
-import { signAccessToken, issueRefreshToken, revokeAllTokens } from "./token.service.js";
+import { signAccessToken, issueRefreshToken, revokeAllTokens, revokeSession } from "./token.service.js";
 
 const err = (msg, code) => Object.assign(new Error(msg), { code });
 
@@ -97,10 +97,12 @@ export const oauthLogin = async (userId) => {
 };
 
 /* ── Logout ── */
-export const logout = (userId) => {
+// Revokes the current session (refresh-token family). Falls back to every session of the
+// user if the request carried no refresh cookie.
+export const logout = async (userId, rawRefreshToken) => {
   console.info(`[auth] Logout for userId: ${userId}`);
-  revokeAllTokens(userId);
-  console.info(`[auth] All tokens revoked for userId: ${userId}`);
+  const revoked = await revokeSession(rawRefreshToken);
+  if (!revoked) await revokeAllTokens(userId);
 };
 
 /* ── Resend OTP ── */
